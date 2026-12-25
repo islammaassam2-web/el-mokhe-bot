@@ -4,8 +4,19 @@ import logging
 from datetime import datetime, timezone
 
 DB_NAME = "elmokhe_ai.db"
+TARGET_MEMBERS = 10000
 
 logger = logging.getLogger(__name__)
+
+
+# =====================================
+# DATABASE CONNECTION
+# =====================================
+
+def db():
+    conn = sqlite3.connect(DB_NAME, timeout=30)
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
 
 
 # =====================================
@@ -17,15 +28,15 @@ def now():
 
 
 # =====================================
-# DATABASE
+# DATABASE INITIALIZATION
 # =====================================
 
 def init_growth_db():
     """Create growth tables without deleting existing data."""
 
-    with sqlite3.connect(DB_NAME) as db:
+    with db() as conn:
 
-        db.execute("""
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS growth_campaigns (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -37,7 +48,7 @@ def init_growth_db():
             )
         """)
 
-        db.execute("""
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS growth_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 campaign_id INTEGER NOT NULL,
@@ -46,16 +57,17 @@ def init_growth_db():
                 UNIQUE(campaign_id, user_id),
                 FOREIGN KEY(campaign_id)
                     REFERENCES growth_campaigns(id)
+                    ON DELETE CASCADE
             )
         """)
 
-        db.execute("""
+        conn.execute("""
             CREATE INDEX IF NOT EXISTS
             idx_growth_campaign_events
             ON growth_events(campaign_id)
         """)
 
-        db.execute("""
+        conn.execute("""
             CREATE INDEX IF NOT EXISTS
             idx_growth_joined_at
             ON growth_events(joined_at)
@@ -73,25 +85,37 @@ async def create_campaign(
     chat_id,
     name,
     source,
-    created_by=None
+    created_by=None,
+    platform="Telegram"
 ):
     """
     Create a unique Telegram invite link
-    for a growth campaign.
+    and register its campaign.
     """
 
+    name = (name or "").strip()
+    source = (source or "").strip()
+    platform = (platform or "Telegram").strip()
+
     if not name or not source:
-        raise ValueError("Campaign name and source are required.")
+        raise ValueError(
+            "Campaign name and source are required."
+        )
+
+    if len(name) > 32:
+        raise ValueError(
+            "Telegram invite link name must not exceed 32 characters."
+        )
 
     invite = await bot.create_chat_invite_link(
         chat_id=chat_id,
-        name=name[:32],
+        name=name,
         creates_join_request=False
     )
 
-    with sqlite3.connect(DB_NAME) as db:
+    with db() as conn:
 
-        cursor = db.execute("""
+        cursor = conn.execute("""
             INSERT INTO growth_campaigns (
                 name,
                 platform,
@@ -103,7 +127,7 @@ async def create_campaign(
             VALUES (?, ?, ?, ?, ?, ?)
         """, (
             name,
-            "Telegram",
+            platform,
             source,
             invite.invite_link,
             now(),
@@ -120,7 +144,7 @@ async def create_campaign(
     return {
         "campaign_id": campaign_id,
         "name": name,
-        "platform": "Telegram",
+        "platform": platform,
         "source": source,
         "invite_link": invite.invite_link
     }
@@ -131,19 +155,16 @@ async def create_campaign(
 # =====================================
 
 def record_join(invite_link, user_id):
-    """
-    Record a member who joined using
-    a campaign invite link.
-    """
+    """Record a member joining through a campaign link."""
 
     if not invite_link or not user_id:
         return False
 
     try:
 
-        with sqlite3.connect(DB_NAME) as db:
+        with db() as conn:
 
-            campaign = db.execute("""
+            campaign = conn.execute("""
                 SELECT id
                 FROM growth_campaigns
                 WHERE invite_link = ?
@@ -152,7 +173,7 @@ def record_join(invite_link, user_id):
             if not campaign:
                 return False
 
-            cursor = db.execute("""
+            cursor = conn.execute("""
                 INSERT OR IGNORE INTO growth_events (
                     campaign_id,
                     user_id,
@@ -168,7 +189,9 @@ def record_join(invite_link, user_id):
             return cursor.rowcount > 0
 
     except sqlite3.Error:
-        logger.exception("Could not record campaign join.")
+        logger.exception(
+            "Could not record campaign join."
+        )
         return False
 
 
@@ -177,11 +200,10 @@ def record_join(invite_link, user_id):
 # =====================================
 
 def get_campaign_stats():
-    """Return campaign performance."""
 
-    with sqlite3.connect(DB_NAME) as db:
+    with db() as conn:
 
-        rows = db.execute("""
+        rows = conn.execute("""
             SELECT
                 c.id,
                 c.name,
@@ -190,11 +212,14 @@ def get_campaign_stats():
                 c.invite_link,
                 COUNT(e.id) AS members
             FROM growth_campaigns c
-
             LEFT JOIN growth_events e
                 ON c.id = e.campaign_id
-
-            GROUP BY c.id
+            GROUP BY
+                c.id,
+                c.name,
+                c.platform,
+                c.source,
+                c.invite_link
             ORDER BY members DESC
         """).fetchall()
 
@@ -206,11 +231,10 @@ def get_campaign_stats():
 # =====================================
 
 def get_total_growth():
-    """Return total tracked campaign joins."""
 
-    with sqlite3.connect(DB_NAME) as db:
+    with db() as conn:
 
-        result = db.execute("""
+        result = conn.execute("""
             SELECT COUNT(DISTINCT user_id)
             FROM growth_events
         """).fetchone()
@@ -224,9 +248,9 @@ def get_total_growth():
 
 def get_campaign_count():
 
-    with sqlite3.connect(DB_NAME) as db:
+    with db() as conn:
 
-        result = db.execute("""
+        result = conn.execute("""
             SELECT COUNT(*)
             FROM growth_campaigns
         """).fetchone()
@@ -240,14 +264,9 @@ def get_campaign_count():
 
 def delete_campaign(campaign_id):
 
-    with sqlite3.connect(DB_NAME) as db:
+    with db() as conn:
 
-        db.execute("""
-            DELETE FROM growth_events
-            WHERE campaign_id = ?
-        """, (campaign_id,))
-
-        cursor = db.execute("""
+        cursor = conn.execute("""
             DELETE FROM growth_campaigns
             WHERE id = ?
         """, (campaign_id,))
@@ -269,8 +288,8 @@ def get_growth_report():
         "total_members": total,
         "total_campaigns": campaigns,
         "campaigns": stats,
-        "target": 10000,
-        "remaining": max(0, 10000 - total)
+        "target": TARGET_MEMBERS,
+        "remaining": max(0, TARGET_MEMBERS - total)
     }
 
 
